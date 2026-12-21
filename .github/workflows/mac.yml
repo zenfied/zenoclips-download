@@ -1,0 +1,97 @@
+# Mac build of ZenoClips on GitHub's Apple Silicon Mac (free in this public repository).
+# Copy of release-tools/mac/mac.yml in the app folder; it lives in zenfied/zenoclips-download as .github/workflows/mac.yml.
+#
+# The app's source is never committed here. release-tools/mac/send.js (run on the Windows PC) puts it in a DRAFT
+# release (drafts are seen only by the owner), starts this workflow, and deletes the draft when it is done.
+# The results (check pictures, and the .dmg for a test build) go back into that same draft.
+# With "release" set, the Mac files are also attached to that release (it may still be a draft).
+name: Mac build
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Draft release that holds source.tgz
+        required: true
+      release:
+        description: Release tag to attach the Mac files to (empty = test build)
+        required: false
+        default: ''
+      deep:
+        description: Also let the setup window install every style's parts on the Mac
+        type: boolean
+        default: false
+permissions:
+  contents: write
+concurrency: mac-build
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SRC: ${{ inputs.source }}
+      REL: ${{ inputs.release }}
+      DEEP: ${{ inputs.deep }}
+    steps:
+      - name: Source (from the draft)
+        run: |
+          echo "CHECK=$RUNNER_TEMP/check" >> "$GITHUB_ENV"
+          gh release download "$SRC" -R "$GITHUB_REPOSITORY" -p source.tgz -D "$RUNNER_TEMP"
+          mkdir app && tar -xzf "$RUNNER_TEMP/source.tgz" -C app
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Packages
+        working-directory: app
+        run: npm ci --no-audit --no-fund
+      - name: Tools for the Mac (Node, Python, FFmpeg)
+        working-directory: app
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: bash release-tools/mac/fetch-tools.sh
+      - name: Open the app and check it
+        working-directory: app
+        run: bash release-tools/mac/check.sh "$CHECK" "$DEEP"
+      - name: Build, sign and notarize
+        working-directory: app
+        env:
+          CSC_LINK: ${{ secrets.MAC_CERT_P12 }}
+          CSC_KEY_PASSWORD: ${{ secrets.MAC_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: 9ZD7GT674A
+        run: |
+          if [ -z "$CSC_LINK" ]; then
+            echo "No Apple certificate yet: the app folder only, unsigned (it shows the build works, it is not for people)"
+            unset CSC_LINK CSC_KEY_PASSWORD; export CSC_IDENTITY_AUTO_DISCOVERY=false
+            npx electron-builder --mac dir --arm64 --publish never -c.directories.output=out -c.mac.identity=null -c.mac.notarize=false
+            exit 0
+          fi
+          echo "SIGNED=1" >> "$GITHUB_ENV"
+          EXTRA=""
+          if [ -z "$APPLE_APP_SPECIFIC_PASSWORD" ]; then echo "No notarization password yet: signed, not notarized"; EXTRA="-c.mac.notarize=false"; fi
+          npx electron-builder --mac --arm64 --publish never -c.directories.output=out $EXTRA
+      - name: Check the signature
+        if: env.SIGNED == '1'
+        working-directory: app
+        run: |
+          APP=out/mac-arm64/ZenoClips.app
+          codesign --verify --deep --strict --verbose=2 "$APP" 2>&1 | tee "$CHECK/signature.txt"
+          codesign -dv --verbose=2 "$APP" 2>&1 | grep -E 'Authority|TeamIdentifier|Timestamp|flags' | tee -a "$CHECK/signature.txt" || true
+          spctl -a -vvv -t exec "$APP" 2>&1 | tee -a "$CHECK/signature.txt" || true
+          xcrun stapler validate out/ZenoClips-Mac.dmg 2>&1 | tee -a "$CHECK/signature.txt" || true
+          du -sh out/ZenoClips-Mac.dmg out/ZenoClips-Mac.zip | tee -a "$CHECK/signature.txt"
+      - name: Results into the draft
+        if: always()
+        working-directory: app
+        run: |
+          shopt -s nullglob
+          files=("$CHECK"/*)
+          if [ -z "$REL" ] && [ -f out/ZenoClips-Mac.dmg ]; then files+=(out/ZenoClips-Mac.dmg); fi
+          if [ ${#files[@]} -gt 0 ]; then gh release upload "$SRC" -R "$GITHUB_REPOSITORY" --clobber "${files[@]}"; fi
+      - name: Mac files into the release
+        if: success() && inputs.release != '' && env.SIGNED == '1'
+        working-directory: app
+        run: |
+          gh release upload "$REL" -R "$GITHUB_REPOSITORY" --clobber \
+            out/ZenoClips-Mac.dmg out/ZenoClips-Mac.dmg.blockmap out/ZenoClips-Mac.zip out/ZenoClips-Mac.zip.blockmap out/latest-mac.yml
